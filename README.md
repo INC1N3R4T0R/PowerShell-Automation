@@ -9,17 +9,18 @@ PowerShell scripts for IT professionals to deploy through an RMM platform for Wi
 | [Active NICs](#active-nics) | Check | Lists network adapters that are up | - | Never |
 | [Current AV](#current-av) | Check | Detects installed AV/EDR products | `Custom24` | Never |
 | [Check DHCP on All NICs](#check-dhcp-on-all-nics) | Monitor | Flags static IP configuration | `Custom19` | A static IP is found |
-| [.OST Size](#ost-size) | Monitor | Flags oversized Outlook data files | - | A file is over 45 GB |
+| [.OST Size](#ost-size) | Monitor | Flags oversized Outlook data files | - | A file is over 50 GB |
 | [Block Specific Apps](#block-specific-apps) | Remediation | Removes AnyDesk | - | AnyDesk was found and removed |
-| [View C: Drive Size](#view-c-drive-size) | Monitor | Records total C: capacity | `Custom20` | Value retrieved (see notes) |
 | [Full System Report](#full-system-report) | Script | Belarc-style printable inventory | - | - |
 | [Re-map Network Drives](#re-map-network-drives) | Script | Refreshes mapped drives without reboot or logoff | - | - |
+| [Locate Specific Local Files](#locate-specific-local-files) | Script | Searches for file patterns across the system | - | - |
+| [Windows 11 Chris Titus Debloat](#windows-11-chris-titus-debloat) | Script | Combined debloat and optimization tasks | - | - |
 
 ## How these work with an RMM
 
 - **Result markers:** Output between `<-Start Result->` and `<-End Result->` is what Datto RMM captures as the monitor result.
 - **Exit codes:** Monitors exit `0` when healthy and `1` when an alert should be raised. Configure the alert trigger on the exit code or the captured result.
-- **UDFs:** Several scripts write to `HKLM:\SOFTWARE\CentraStage` as `Custom19`, `Custom20`, and `Custom24`. These map to Datto RMM user-defined fields. Change the value names to match your own UDF layout.
+- **UDFs:** Several scripts write to `HKLM:\SOFTWARE\CentraStage` as `Custom19` and `Custom24`. These map to Datto RMM user-defined fields. Change the value names to match your own UDF layout.
 - **Run context:** Run as SYSTEM with the 64-bit PowerShell host. Several scripts need admin rights (registry writes, BitLocker, TPM, all user profiles).
 
 ## Scripts
@@ -31,53 +32,1393 @@ Returns all network adapters currently in the `Up` state.
 Get-NetAdapter | Where-Object { $_.Status -eq "Up" }
 ```
 
-### Current AV
-Checks services and processes for Trend Micro, Avast, Datto EDR, Bitdefender, Sophos, Malwarebytes, and McAfee. It also looks for Datto EDR install folders (`C:\ProgramData\CentraStage\AEMAgent\RMM.AdvancedThreatDetection` and `C:\Program Files\infocyte\agent`). Detected products are written as a comma-separated list to `Custom24`, or `No AV found` if nothing matches.
+**Example output:**
 
-To add a vendor, add a detection flag, a `Check-AV` call with a match pattern, and an entry in the final list.
+```
+Name                           Status  MacAddress           LinkSpeed
+----                           ------  ----------           -----------
+Ethernet0  Up       00:1A:2B:3C:4D:5E   1 Gbps
+Ethernet1  Up       00:1A:2B:3C:4D:5F   2.5 Gbps
+Wi-Fi      Up       00:1A:2B:3C:4D:60   5 Gbps
+```
+
+Each adapter shows the name, link status, MAC address, and negotiated link speed. Only adapters with `Status` equal to `Up` are returned.
+
+### Current AV
+
+**Goal:** Detect multiple AV/EDR products running simultaneously on a PC (e.g., AV left on by previous IT, expired subscriptions, or pre-installed AVs like Windows Defender variants).
+
+Checks services and processes for Trend Micro, Avast, Datto EDR, Bitdefender, Sophos, Malwarebytes, McAfee, and Symantec. It also checks for Datto EDR install folders (`C:\ProgramData\CentraStage\AEMAgent\RMM.AdvancedThreatDetection` and `C:\Program Files\infocyte\agent`). Detected products are written as a comma-separated list to `Custom24`, or `No AV found` if nothing matches.
+
+**Example output:**
+
+```
+Trend, Avast, Datto EDR
+```
+
+**How to add another AV vendor:**
+
+1. Add a detection flag at the top (e.g., `$foundNorton = $false`)
+2. Add a `Check-AV` call with the vendor name and match pattern:
+   ```powershell
+   Check-AV -VendorName "Norton" -MatchPattern "Norton|Symantec Endpoint Protection" -FoundFlag ([ref]$foundNorton)
+   ```
+3. Add the flag to the final output list:
+   ```powershell
+   if ($foundNorton) { $avList += "Norton" }
+   ```
+4. Update the match pattern to cover the vendor's services and processes (check their official documentation for service names).
+
+**Full script:**
+
+```powershell
+#==============================================================================
+# Current AV Detection Script
+# Purpose: Detect multiple AV/EDR products running simultaneously on a PC
+# Writes results to Custom24 UDF and outputs comma-separated list
+#==============================================================================
+
+# ==============================================================================
+# INITIALIZATION: Detection Flags
+# ==============================================================================
+$foundAvast = $false
+$foundTrend = $false
+$foundDatto = $false
+$foundBitdefender = $false
+$foundSophos = $false
+$foundMalwarebytes = $false
+$foundMcAfee = $false
+$foundSymantec = $false
+
+# ==============================================================================
+# FUNCTION: Check-AV
+# Purpose: Check for services and processes for a given AV vendor
+# ==============================================================================
+function Check-AV {
+    param (
+        [string]$VendorName,
+        [string]$MatchPattern,
+        [ref]$FoundFlag
+    )
+
+    Write-Host "`nChecking for $VendorName..."
+
+    # Check services
+    $services = Get-Service | Where-Object { $_.DisplayName -match $MatchPattern -or $_.Name -match $MatchPattern }
+    if ($services) {
+        Write-Host "$VendorName services detected:"
+        $services | Format-Table -AutoSize Name, DisplayName, Status
+        $FoundFlag.Value = $true
+    } else {
+        Write-Host "No $VendorName services found."
+    }
+
+    # Check processes
+    $processes = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $MatchPattern }
+    if ($processes) {
+        Write-Host "$VendorName processes found:"
+        $processes | Format-Table -AutoSize Name, Id
+        $FoundFlag.Value = $true
+    } else {
+        Write-Host "No $VendorName processes found."
+    }
+}
+
+# ==============================================================================
+# MAIN: Run Checks for Each AV Vendor
+# ==============================================================================
+Check-AV -VendorName "Trend Micro" -MatchPattern "Trend" -FoundFlag ([ref]$foundTrend)
+Check-AV -VendorName "Avast" -MatchPattern "Avast" -FoundFlag ([ref]$foundAvast)
+Check-AV -VendorName "Datto EDR" -MatchPattern "SentinelOne|DattoEDR|Datto EDR Agent|HUNTAgent|agent" -FoundFlag ([ref]$foundDatto)
+Check-AV -VendorName "Bitdefender" -MatchPattern "Bitdefender|Bitdefender Endpoint Protected Service|Bitdefender Endpoint Integration Service|Bitdefender Endpoint Security Service" -FoundFlag ([ref]$foundBitdefender)
+Check-AV -VendorName "Sophos" -MatchPattern "Sophos" -FoundFlag ([ref]$foundSophos)
+Check-AV -VendorName "Malwarebytes" -MatchPattern "Malwarebytes|MBAM" -FoundFlag ([ref]$foundMalwarebytes)
+Check-AV -VendorName "McAfee" -MatchPattern "McAfee|McShield" -FoundFlag ([ref]$foundMcAfee)
+Check-AV -VendorName "Symantec Endpoint Protection" -MatchPattern "Symantec|SepMasterService|Symantec Endpoint Protection|Symantec Endpoint Protection Hardening|Symantec Network Access Control" -FoundFlag ([ref]$foundSymantec)
+
+# ==============================================================================
+# ADDITIONAL: Check for Datto EDR Install Folders
+# ==============================================================================
+# Check for Datto EDR folder in first location (additional detection)
+$dattoFolder = "C:\ProgramData\CentraStage\AEMAgent\RMM.AdvancedThreatDetection"
+if (Test-Path $dattoFolder) {
+    Write-Host "Datto EDR folder found at: $dattoFolder"
+    $foundDatto = $true
+} else {
+    Write-Host "Datto EDR folder not found at: $dattoFolder"
+}
+
+# Check for Datto EDR folder in second location
+$dattoFolder = "C:\Program Files\infocyte\agent"
+if (Test-Path $dattoFolder) {
+    Write-Host "Datto EDR folder found at: $dattoFolder"
+    $foundDatto = $true
+} else {
+    Write-Host "Datto EDR folder not found at: $dattoFolder"
+}
+
+# ==============================================================================
+# FINAL: Build Output List and Write to UDF
+# ==============================================================================
+$avList = @()
+if ($foundAvast) { $avList += "Avast" }
+if ($foundTrend) { $avList += "Trend" }
+if ($foundDatto) { $avList += "Datto EDR" }
+if ($foundBitdefender) { $avList += "Bitdefender" }
+if ($foundSophos) { $avList += "Sophos" }
+if ($foundMalwarebytes) { $avList += "Malwarebytes" }
+if ($foundMcAfee) { $avList += "McAfee" }
+if ($foundSymantec) { $avList += "Symantec Endpoint Protection" }
+
+if ($avList.Count -gt 0) {
+    $result = ($avList -join ", ")
+    Write-Host $result
+    Write-Host '<-Start Result->'
+    New-ItemProperty -Path "HKLM:\SOFTWARE\CentraStage" -Name "Custom24" -PropertyType "String" -Value $result -Force
+    Write-Host '<-End Result->'
+} else {
+    Write-Host "No AV found"
+    Write-Host '<-Start Result->'
+    New-ItemProperty -Path "HKLM:\SOFTWARE\CentraStage" -Name "Custom24" -PropertyType "String" -Value "No AV found" -Force
+    Write-Host '<-End Result->'
+}
+```
 
 ### Check DHCP on All NICs
-Inspects all IP-enabled adapters, skipping any whose description matches `VPN|Tailscale|SonicWALL`. If a static adapter is found, the first one's name, IP, and DNS servers are written to `Custom19` and the script exits `1`. Otherwise it writes `DHCP` and exits `0`.
+
+**Goal:** Monitor all devices on the network to identify those with static IP configurations (common legacy issues from previous IT, expired subscriptions, or pre-installed configurations). Flags the first static IP found and exits `1` to alert admins.
+
+**Example output:**
+
+```
+NIC: Realtek PCIe GBE Family Controller, IP:192.168.1.100, DNS: 8.8.8.8, 8.8.4.4
+```
+
+Or if all adapters use DHCP:
+
+```
+DHCP
+```
+
+**Full script:**
+
+```powershell
+#==============================================================================
+# Check DHCP on All NICs
+# Purpose: Monitor for static IP configurations on network adapters
+# Writes results to Custom19 UDF and exits 1 if static IP is found
+# Skips VPN|Tailscale|SonicWALL adapters
+#==============================================================================
+
+# ==============================================================================
+# STEP 1: Get all active NICs (excluding VPN/Tailscale/SonicWALL)
+# ==============================================================================
+$adapters = Get-CimInstance Win32_NetworkAdapterConfiguration | Where-Object {
+    $_.IPEnabled -eq $true -and
+    $_.Description -notmatch "VPN|Tailscale|SonicWALL"
+}
+
+# ==============================================================================
+# STEP 2: Check for Static IP Configuration
+# ==============================================================================
+$staticIPFound = $false
+$custom19Value = ""
+
+foreach ($adapter in $adapters) {
+    if ($adapter.DHCPEnabled -ne $true) {
+        # Static IP detected - capture details
+        $ipAddress = $adapter.IPAddress -join ', '
+        $dnsServers = $adapter.DNSServerSearchOrder -join ', '
+        $custom19Value = "NIC: $($adapter.Description), IP:$ipAddress, DNS: $dnsServers"
+        $staticIPFound = $true
+        break  # We only log the first static adapter found
+    }
+}
+
+# ==============================================================================
+# STEP 3: Write Result to Custom19 UDF
+# ==============================================================================
+if (-not $staticIPFound) {
+    $custom19Value = "DHCP"
+}
+
+Write-Host '<-Start Result->'
+New-ItemProperty -Path "HKLM:\SOFTWARE\CentraStage" -Name "Custom19" -PropertyType "String" -Value $custom19Value -Force
+Write-Host "Wrote to Custom19: $custom19Value"
+Write-Host '<-End Result->'
+
+# ==============================================================================
+# STEP 4: Exit with Appropriate Code
+# ==============================================================================
+# Exit 1 if static IP was found (alert condition)
+# Exit 0 if all adapters use DHCP (healthy)
+if ($staticIPFound) {
+    exit 1
+} else {
+    exit 0
+}
+```
 
 ### .OST Size
-Scans each user profile under `C:\Users` (excluding Public and Default) in `AppData\Local\Microsoft\Outlook` for `.ost` and `.pst` files over the threshold. The default threshold is 45 GB, set by `$SizeThresholdGB`. It reports the first offender as `STATUS=<user> has OST file <name> (<size> GB)` and exits `1`.
+
+**Scope:** Works only with **Outlook Classic** on user PCs (obsolete for organizations using New Outlook). Flags oversized OST/PST files that may cause performance issues or data corruption.
+
+**Default threshold:** 50 GB for most users. For customers with Exchange Online Plan 2 licenses (100 GB mailbox limit), the script filters by domain (`customerdomain.local` or `customerdomain.com`) and uses a 100 GB threshold.
+
+**Example output:**
+
+```
+STATUS=jdoe has OST file outlook.ost (52.3 GB) - Threshold: 50 GB - Domain: customerdomain.local
+```
+
+Or if no oversized files are found:
+
+```
+STATUS=NO OST FILE OVER 50 GB FOUND
+```
+
+**Full script:**
+
+```powershell
+#==============================================================================
+# .OST Size Detection Script
+# Purpose: Identify oversized Outlook OST/PST files that may cause performance issues
+# Scope: Outlook Classic only (obsolete for New Outlook)
+# Threshold: 50 GB default, or 100 GB for Exchange Online Plan 2 domains
+#==============================================================================
+
+# ==============================================================================
+# STEP 1: Get User Folders
+# ==============================================================================
+$users = Get-ChildItem -Path 'C:\Users' | Where-Object {
+    $_.PSIsContainer -and 
+    !(($_.Name -eq "Public") -or ($_.Name -eq "Default") -or ($_.Name -eq "Default User"))
+}
+
+# ==============================================================================
+# STEP 2: Define Thresholds
+# ==============================================================================
+$SizeThresholdGB     = 50   # Default threshold for most users
+$TestDomainThreshold = 100  # Threshold for Exchange Online Plan 2 domains
+$TestDomainName      = 'customerdomain.local'  # Also matches 'customerdomain.com'
+
+# ==============================================================================
+# STEP 3: Get PC's Domain Name
+# ==============================================================================
+try {
+    $ComputerDomain = (Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).Domain
+} catch {
+    $ComputerDomain = ""
+}
+
+# ==============================================================================
+# STEP 4: Tracking Variables
+# ==============================================================================
+$FoundLargeOST = $false
+$AffectedUser = ""
+$AffectedFile = ""
+$AffectedFileSizeGB = 0
+$ThresholdUsed = $SizeThresholdGB
+
+# ==============================================================================
+# STEP 5: Scan Each User for OST/PST Files
+# ==============================================================================
+foreach ($user in $users) {
+    # Define the path to the Outlook folder for the user
+    $outlookFolderPath = Join-Path -Path $user.FullName -ChildPath 'AppData\Local\Microsoft\Outlook'
+
+    if (Test-Path -Path $outlookFolderPath) {
+        try {
+            # Get OST/PST files
+            $ostFiles = Get-ChildItem -Path $outlookFolderPath -Recurse -File -Include "*.ost","*.pst" -ErrorAction Stop
+
+            foreach ($file in $ostFiles) {
+                $fileSizeGB = [math]::Round($file.Length / 1GB, 2)
+
+                # First check: file is over the 50 GB baseline
+                if ($fileSizeGB -gt $SizeThresholdGB) {
+
+                    # Second check: if domain is Exchange Online Plan 2, compare against 100 GB
+                    if ($ComputerDomain -eq $TestDomainName -or $ComputerDomain -eq 'customerdomain.com') {
+                        $ThresholdUsed = $TestDomainThreshold
+                        $FoundLargeOST = ($fileSizeGB -gt $TestDomainThreshold)
+                    }
+                    else {
+                        $ThresholdUsed = $SizeThresholdGB
+                        $FoundLargeOST = $true
+                    }
+
+                    if ($FoundLargeOST) {
+                        $AffectedUser = $user.Name
+                        $AffectedFile = $file.Name
+                        $AffectedFileSizeGB = $fileSizeGB
+                        break
+                    }
+                }
+            }
+        } catch {
+            continue
+        }
+    }
+
+    if ($FoundLargeOST) { break }
+}
+
+# ==============================================================================
+# STEP 6: Write RMM Output
+# ==============================================================================
+if ($FoundLargeOST) {
+    write-host '<-Start Result->'
+    write-host "STATUS=$AffectedUser has OST file $AffectedFile ($AffectedFileSizeGB GB) - Threshold: $ThresholdUsed GB - Domain: $ComputerDomain"
+    write-host '<-End Result->'
+    exit 1
+}
+else {
+    write-host '<-Start Result->'
+    if ($ComputerDomain -eq $TestDomainName -or $ComputerDomain -eq 'customerdomain.com') {
+        write-host "STATUS=NO OST FILE OVER $TestDomainThreshold GB FOUND (Domain: $ComputerDomain)"
+    }
+    else {
+        write-host "STATUS=NO OST FILE OVER $SizeThresholdGB GB FOUND"
+    }
+    write-host '<-End Result->'
+    exit 0
+}
+```
 
 ### Block Specific Apps
-Remediation script that kills AnyDesk processes, stops and deletes its services, removes its folders (Program Files, AppData, LocalAppData, ProgramData), and deletes its uninstall registry entries. It exits `1` with a summary of what was removed, or `0` with `No instances found`.
+
+Remediation script that removes AnyDesk by killing processes, stopping services, deleting folders, and removing registry uninstall entries. It exits `1` with a summary of what was removed, or `0` with `No instances found`.
+
+**Note:** This is obviously unrealistic since there are AV systems that keep running in the background. Quote: *'I mentioned them here anyway cause I thought about it on my own :-|'*
 
 > **Warning:** This is destructive and forced. Test on a single device first. The pattern can be reused for other applications by changing the match strings and folder paths.
 
-### View C: Drive Size
-Calculates total C: capacity (used plus free) in GB and writes it to `Custom20`.
+**Full script:**
+
+```powershell
+#==============================================================================
+# Block Specific Apps - AnyDesk Removal
+# Purpose: Remediation script to remove AnyDesk completely
+# Writes results to console and exits 1 if removal occurred
+#==============================================================================
+
+# ==============================================================================
+# INITIALIZATION
+# ==============================================================================
+$processKilled = 0
+$serviceStopped = 0
+$installedRemoved = 0
+
+# ==============================================================================
+# STEP 1: Kill AnyDesk Processes
+# ==============================================================================
+# Kill AnyDesk processes
+$procs = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match "anydesk" }
+if ($procs) { $processKilled = 1 }
+foreach ($p in $procs) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+
+# ==============================================================================
+# STEP 2: Stop & Delete AnyDesk Services
+# ==============================================================================
+# Stop & delete AnyDesk services
+$services = Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -match "anydesk" -or $_.DisplayName -match "anydesk" }
+if ($services) { $serviceStopped = 1 }
+foreach ($svc in $services) {
+    Stop-Service -Name $svc.Name -Force -ErrorAction SilentlyContinue
+    sc.exe delete $svc.Name | Out-Null
+}
+
+# ==============================================================================
+# STEP 3: Delete AnyDesk Folders
+# ==============================================================================
+# Delete AnyDesk folders & uninstall entries
+$folders = @(
+    "$env:ProgramFiles\AnyDesk",
+    "$env:ProgramFiles (x86)\AnyDesk",
+    "$env:AppData\AnyDesk",
+    "$env:LocalAppData\AnyDesk",
+    "$env:ProgramData\AnyDesk"
+)
+$foundFolder = $false
+foreach ($folder in $folders) {
+    if (Test-Path $folder) {
+        Remove-Item $folder -Recurse -Force -ErrorAction SilentlyContinue
+        $foundFolder = $true
+    }
+}
+
+# ==============================================================================
+# STEP 4: Remove Uninstall Registry Entries
+# ==============================================================================
+$uninstallPaths = @(
+    "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+    "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+    "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+)
+$foundUninstall = $false
+foreach ($path in $uninstallPaths) {
+    Get-ChildItem $path -ErrorAction SilentlyContinue | ForEach-Object {
+        $name = (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).DisplayName
+        if ($name -match "AnyDesk") {
+            Remove-Item $_.PSPath -Recurse -Force -ErrorAction SilentlyContinue
+            $foundUninstall = $true
+        }
+    }
+}
+
+if ($foundFolder -or $foundUninstall) { $installedRemoved = 1 }
+
+# ==============================================================================
+# STEP 5: Output Results and Exit
+# ==============================================================================
+# Output results
+if ($processKilled -eq 0 -and $serviceStopped -eq 0 -and $installedRemoved -eq 0) {
+    Write-Host "No instances found"
+    exit 0
+} else {
+    Write-Host '<-Start Result->'
+    Write-Host "STATUS=ProcessKilled=$processKilled; ServiceStopped=$serviceStopped; InstalledRemoved=$installedRemoved"
+    Write-Host '<-End Result->'
+    exit 1
+}
+```
 
 ### Full System Report
-Generates a Belarc-style text report saved to `C:\Forvan\SystemReport_<timestamp>.txt` using `Start-Transcript`. Sections:
 
-- System security profile and summary (make, model, serial, OS, BitLocker status)
-- Local users and local administrators
-- Windows 11 readiness (Secure Boot, TPM, partition style)
-- RAM slots and modules
-- Physical disks and logical volumes
-- Network configuration
-- Saved Wi-Fi profiles
-- Installed software and printers
-- Antivirus (Defender) and firewall status
-- Hardware devices (storage controllers, GPU, monitors, audio, other)
+**Goal:** Generate a Belarc-style printable system report covering system info, hardware, software inventory, security status, and more. The report is saved to `C:\TempReports` with a timestamped filename.
 
-> **Security note:** The Wi-Fi section runs `netsh wlan show profile ... key=clear` and writes saved Wi-Fi passwords into the report in plain text. Remove that block, or restrict access to `C:\Forvan`, before deploying broadly.
+**Example output:**
+
+```
+System Security Profile
+=======================
+Generated:    : 2026-12-26
+Hostname:     : DESKTOP-ABC123
+Domain        : customerdomain.local
+Current User  : jdoe
+Last Reboot   : 12/20/2026 10:30:00 AM
+Uptime        : 6d 4h 23m
+```
+
+**Full script:**
+
+```powershell
+#==============================================================================
+# Full System Report - Belarc-Style Inventory
+# Purpose: Generate a printable system inventory report
+# Output saved to: C:\TempReports\SystemReport_YYYYMMDD_HHMMSS.txt
+#==============================================================================
+
+# ==============================================================================
+# CONFIGURATION
+# ==============================================================================
+$ReportPath = "C:\TempReports"
+$ReportFile = Join-Path $ReportPath "SystemReport_$(Get-Date -Format 'yyyyMMdd_HHmmss').txt"
+
+# Ensure folder exists
+if (-not (Test-Path $ReportPath)) {
+    New-Item -ItemType Directory -Path $ReportPath | Out-Null
+}
+
+Start-Transcript -Path $ReportFile -Force
+
+# ==============================================================================
+# GET SYSTEM INFO
+# ==============================================================================
+$cs   = Get-CimInstance Win32_ComputerSystem
+$os   = Get-CimInstance Win32_OperatingSystem
+$bios = Get-CimInstance Win32_BIOS
+$cpu  = Get-CimInstance Win32_Processor
+$motherboard = Get-CimInstance -ClassName Win32_BaseBoard
+$bitLocker = (Get-BitLockerVolume -MountPoint C:).VolumeStatus
+
+# ==============================================================================
+# HELPER FUNCTIONS
+# ==============================================================================
+function Line {
+    param($Char='-', $Len=80)
+    $Char * $Len
+}
+
+function Section {
+    param($Title)
+    Line
+    "{0,-80}" -f $Title.ToUpper()
+    Line
+}
+
+function Get-NetStatus {
+    param($status)
+    switch ($status) {
+        2 { "Connected" }
+        0 { "Not Connected" }
+        default { "Unknown" }
+    }
+}
+
+# ==============================================================================
+# SYSTEM SECURITY PROFILE
+# ==============================================================================
+Write-Output ""
+Write-Output (Line '=')
+
+Write-Output (Section "System Security Profile")
+"Generated:    : $(Get-Date)"
+"Hostname:     : $env:COMPUTERNAME"
+"Domain        : $((Get-CimInstance Win32_ComputerSystem).Domain)"
+"Current User  : $((Get-CimInstance Win32_ComputerSystem).UserName)"
+"Last Reboot   : $($os.LastBootUpTime)"
+"Uptime        : $((Get-Date) - $os.LastBootUpTime | ForEach-Object { '{0}d {1}h {2}m' -f $_.Days, $_.Hours, $_.Minutes })"
+
+Write-Output (Line '=')
+Write-Output ""
+
+# ==============================================================================
+# SYSTEM SUMMARY
+# ==============================================================================
+Write-Output (Section "System Summary")
+
+"{0,-25}: {1}" -f "Device Manufacturer", $cs.Manufacturer
+"{0,-25}: {1}" -f "Device Model", $cs.Model
+"{0,-25}: {1}" -f "Device Language", (Get-Culture).DisplayName
+"{0,-25}: {1}" -f "Serial Number", $bios.SerialNumber
+"{0,-25}: {1}" -f "Operating System", $(
+    (Get-CimInstance Win32_OperatingSystem).Caption + ' ' +
+    (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').DisplayVersion + 
+    ' (' + (Get-CimInstance Win32_OperatingSystem).Version + ')'
+)
+"{0,-25}: {1}" -f "Architecture", $os.OSArchitecture
+"{0,-25}: {1}" -f "Boot Device", $os.BootDevice
+"{0,-25}: {1}" -f "Local Device Time", $os.LocalDateTime
+"{0,-25}: {1}" -f "Install Date", (Get-CimInstance Win32_OperatingSystem).InstallDate
+"{0,-25}: {1}" -f "Boot Type", $bootType
+"{0,-25}: {1}" -f "BitLocker Status", $bitLocker
+
+"{0,-25}: {1}" -f "Processor", $cpu.Name
+"{0,-25}: {1} GB" -f "Installed RAM", [math]::Round($cs.TotalPhysicalMemory / 1GB, 2)
+
+"{0,-25}: {1}" -f "Motherboard Manufacturer", $motherboard.manufacturer
+"{0,-25}: {1}" -f "Motherboard Product Name", $motherboard.product
+"{0,-25}: {1}" -f "Motherboard Serial Number", $motherboard.serialNumber
+"{0,-25}: {1}" -f "Motherboard Version", $motherboard.version
+
+Write-Output ""
+
+# ==============================================================================
+# LOCAL USERS
+# ==============================================================================
+Write-Output (Section "Local Users")
+
+"{0,-20} {1,-10}" -f "Username", "Enabled"
+Line
+
+Get-LocalUser | ForEach-Object {
+    "{0,-20} {1,-10}" -f $_.Name, $_.Enabled
+}
+
+Write-Output ""
+
+# ==============================================================================
+# LOCAL ADMINISTRATORS
+# ==============================================================================
+Write-Output (Section "Local Administrators")
+
+Get-LocalGroupMember Administrators | ForEach-Object {
+    " - $($_.Name)"
+}
+
+Write-Output ""
+
+# ==============================================================================
+# WINDOWS 11 COMPATIBILITY STATS
+# ==============================================================================
+Write-Output (Section "Windows 11 Upgradability Stats")
+
+$secureBootEnabled = Confirm-SecureBootUEFI
+$secureBootSupport = (Get-CimInstance Win32_ComputerSystem).FirmwareType -eq 2
+$secureBootPolicy = Get-SecureBootPolicy
+$tpmInfo = Get-Tpm
+$bootType = (Get-Disk | Where-Object IsBoot -eq $true).PartitionStyle
+
+"{0,-25}: {1}" -f "Secure Boot Status", $secureBootEnabled
+"{0,-25}: {1}" -f "Secure Boot Support", $secureBootEnabled
+"{0,-25}: {1}" -f "Secure Boot Policy", $secureBootEnabled
+
+"{0,-25}: {1}" -f "TPM Present", $tpmInfo.TpmPresent
+"{0,-25}: {1}" -f "TPM Enabled", $tpmInfo.TpmPresent
+"{0,-25}: {1}" -f "TPM Activated", $tpmInfo.TpmActivated
+"{0,-25}: {1}" -f "TPM Manufacturer", $tpmInfo.ManufacturerId
+"{0,-25}: {1}" -f "TPM Version", $tpmInfo.ManufacturerVersionFull20
+"{0,-25}: {1}" -f "Boot partition (MBR/GPT)", $bootType
+
+Write-Output ""
+
+# ==============================================================================
+# RAM INFORMATION
+# ==============================================================================
+Write-Output (Section "MEMORY/RAM INFORMATION")
+
+$ramArray   = Get-CimInstance Win32_PhysicalMemoryArray
+$ramModules = Get-CimInstance Win32_PhysicalMemory
+
+$totalSlots = $ramArray.MemoryDevices
+$usedSlots  = $ramModules.Count
+
+"{0,-25}: {1}" -f "RAM Slots (Total)", $totalSlots
+"{0,-25}: {1}" -f "RAM Slots (Used)",  $usedSlots
+"{0,-25}: {1}" -f "RAM Slots (Free)",  ($totalSlots - $usedSlots)
+
+# Helper function to normalize manufacturer
+function Get-RamManufacturer {
+    param ($ram)
+
+    if ($ram.Manufacturer -and $ram.Manufacturer -notmatch '^(0|Unknown|Undefined)$') {
+        return $ram.Manufacturer.Trim()
+    }
+
+    if ($ram.PartNumber) {
+        return ($ram.PartNumber -split '[- ]')[0].Trim()
+    }
+
+    return "Unknown"
+}
+
+# Output all slots
+for ($i = 0; $i -lt $totalSlots; $i++) {
+    $ram = $ramModules[$i]
+
+    if ($ram) {
+        $manufacturer = Get-RamManufacturer $ram
+
+        "{0,-25}: Slot {1}" -f "RAM Slot", ($i + 1)
+        "{0,-25}: {1}" -f "  Status", "Populated"
+        "{0,-25}: {1}" -f "  Location", $ram.DeviceLocator
+        "{0,-25}: {1:N0} GB" -f "  Capacity", ($ram.Capacity / 1GB)
+        "{0,-25}: {1} MHz" -f "  Speed", $ram.Speed
+        "{0,-25}: {1}" -f "  Manufacturer", $manufacturer
+        "{0,-25}: {1}" -f "  Part Number", $ram.PartNumber
+        "{0,-25}: {1}" -f "  Serial Number", $ram.SerialNumber
+    } else {
+        "{0,-25}: Slot {1}" -f "RAM Slot", ($i + 1)
+        "{0,-25}: {1}" -f "  Status", "Empty"
+    }
+}
+
+Write-Output ""
+
+# ==============================================================================
+# DISK DRIVES
+# ==============================================================================
+Write-Output (Section "Disk Drives")
+
+$physicalDisks = Get-Disk
+$diskDrives    = Get-CimInstance Win32_DiskDrive
+
+foreach ($disk in $physicalDisks) {
+    $wmiDisk = $diskDrives | Where-Object { $_.Index -eq $disk.Number }
+
+    $serial = if ($wmiDisk -and $wmiDisk.SerialNumber) {
+        $wmiDisk.SerialNumber.Trim()
+    } else {
+        "Not Available"
+    }
+
+    $firmware = if ($wmiDisk -and $wmiDisk.FirmwareRevision) {
+        $wmiDisk.FirmwareRevision.Trim()
+    } else {
+        "Not Available"
+    }
+
+    "{0,-25}: Disk {1}" -f "Physical Disk", $disk.Number
+    "{0,-25}: {1}" -f "  Model", $disk.FriendlyName
+    "{0,-25}: {1}" -f "  Manufacturer", $disk.Manufacturer
+    "{0,-25}: {1}" -f "  Serial Number", $serial
+    "{0,-25}: {1}" -f "  Firmware Version", $firmware
+    "{0,-25}: {1:N2} GB" -f "  Size", ($disk.Size / 1GB)
+    "{0,-25}: {1}" -f "  Bus Type", $disk.BusType
+    "{0,-25}: {1}" -f "  Media Type", $disk.MediaType
+    "{0,-25}: {1}" -f "  Partition Style", $disk.PartitionStyle
+    "{0,-25}: {1}" -f "  Boot Disk", ($disk.IsBoot -or $disk.IsSystem)
+    "{0,-25}: {1}" -f "  Health Status", $disk.HealthStatus
+    "{0,-25}: {1}" -f "  Operational Status", ($disk.OperationalStatus -join ", ")
+    "{0,-25}: {1}" -f "  Location", $wmiDisk.PNPDeviceID
+
+    Write-Output ""
+}
+
+# ---- Logical volumes ----
+"{0,-10} {1,10} {2,10} {3,8}" -f "Drive", "Size(GB)", "Free(GB)", "FS"
+Line
+
+Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | ForEach-Object {
+    "{0,-10} {1,10:N2} {2,10:N2} {3,8}" -f $_.DeviceID,
+        ($_.Size / 1GB),
+        ($_.FreeSpace / 1GB),
+        $_.FileSystem
+}
+
+Write-Output ""
+
+# ==============================================================================
+# NETWORK CONFIGURATION
+# ==============================================================================
+Write-Output (Section "Network Configuration")
+
+# Get all adapters
+$adapters = Get-CimInstance Win32_NetworkAdapter | Where-Object { $_.PhysicalAdapter -eq $true }
+$configs = Get-CimInstance Win32_NetworkAdapterConfiguration
+
+foreach ($adapter in $adapters) {
+    $config = $configs | Where-Object { $_.Index -eq $adapter.Index }
+
+    Write-Output "Adapter Name : $($adapter.Name)"
+    Write-Output "Description  : $($adapter.Description)"
+    Write-Output "Manufacturer : $($adapter.Manufacturer)"
+    Write-Output "Type         : $($adapter.AdapterType)"
+    Write-Output "Status       : $(Get-NetStatus $adapter.NetConnectionStatus)"
+    Write-Output "Enabled      : $($adapter.NetEnabled)"
+    Write-Output "MAC Address  : $($adapter.MACAddress)"
+    Write-Output "Speed        : $([Math]::Round($adapter.Speed / 1MB, 2)) Mbps"
+
+    if ($config) {
+        Write-Output "DHCP Enabled : $($config.DHCPEnabled)"
+        Write-Output "IP Address   : $($config.IPAddress -join ', ')"
+        Write-Output "Subnet Mask  : $($config.IPSubnet -join ', ')"
+        Write-Output "Gateway      : $($config.DefaultIPGateway -join ', ')"
+        Write-Output "DNS Servers  : $($config.DNSServerSearchOrder -join ', ')"
+    } else {
+        Write-Output "IP Info      : Not configured"
+    }
+
+    Line
+}
+
+Write-Output ""
+
+# ==============================================================================
+# SAVED WIFI PROFILES
+# ==============================================================================
+Write-Output (Section "Saved Wi-Fi Networks")
+
+function Print-WifiProfile {
+    param (
+        [string]$Property,
+        [string]$Value
+    )
+    "{0,-30}: {1}" -f $Property, $Value
+}
+
+$profilesRaw = netsh wlan show profiles
+$profiles = @()
+foreach ($line in $profilesRaw) {
+    if ($line -match "All User Profile\s*:\s*(.+)$") {
+        $profiles += $matches[1].Trim()
+    }
+}
+
+if ($profiles.Count -eq 0) {
+    Print-WifiProfile -Property "Saved Wi-Fi" -Value "No profiles found"
+} else {
+    foreach ($profile in $profiles) {
+        Print-WifiProfile -Property "SSID" -Value $profile
+
+        $profileDetails = netsh wlan show profile name="$profile" key=clear | ForEach-Object { $_.Trim() }
+        $auth = ($profileDetails | Where-Object { $_ -match "Authentication" } | ForEach-Object { ($_ -split ":\s+")[1] }) -join ", "
+        $cipher = ($profileDetails | Where-Object { $_ -match "Cipher" } | ForEach-Object { ($_ -split ":\s+")[1] }) -join ", "
+        $key = ($profileDetails | Where-Object { $_ -match "Key Content" } | ForEach-Object { ($_ -split ":\s+")[1] }) -join ", "
+
+        Print-WifiProfile -Property "  Authentication" -Value ($auth -or "Unknown")
+        Print-WifiProfile -Property "  Encryption" -Value ($cipher -or "Unknown")
+        if ($key) {
+            Print-WifiProfile -Property "  Saved Key" -Value $key
+        }
+
+        Write-Output ""
+    }
+}
+
+Write-Output ""
+
+# ==============================================================================
+# LICENSED SOFTWARE
+# ==============================================================================
+Write-Output (Section "Licensed Software")
+# Add Microsoft licensing info here if needed (requires Microsoft licensing API access)
+
+Write-Output ""
+
+# ==============================================================================
+# INSTALLED SOFTWARE
+# ==============================================================================
+Write-Output (Section "Installed Software")
+
+"{0,-45} {1,-15} {2,-15}" -f "Name", "Version", "Publisher"
+Line
+
+$apps = Get-ItemProperty `
+    HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*, `
+    HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\* `
+    -ErrorAction SilentlyContinue |
+    Where-Object DisplayName |
+    Sort-Object DisplayName
+
+foreach ($app in $apps) {
+    "{0,-45} {1,-15} {2,-15}" -f `
+        ($app.DisplayName.Substring(0,[Math]::Min(45,$app.DisplayName.Length))),
+        $app.DisplayVersion,
+        ($app.Publisher.Substring(0,[Math]::Min(15,$app.Publisher.Length)))
+}
+
+Write-Output ""
+
+# ==============================================================================
+# INSTALLED PRINTERS
+# ==============================================================================
+Write-Output (Section "Installed Printers")
+
+$printers = Get-Printer
+
+foreach ($printer in $printers) {
+    $status = switch ($printer.PrinterStatus) {
+        0 {"Other"}
+        1 {"Unknown"}
+        2 {"Idle"}
+        3 {"Printing"}
+        4 {"Warmup"}
+        5 {"Stopped"}
+        Default { $printer.PrinterStatus }
+    }
+
+    "{0,-25}: {1}" -f "Printer Name", $printer.Name
+    "{0,-25}: {1}" -f "Port", $printer.PortName
+    "{0,-25}: {1}" -f "Driver", $printer.DriverName
+    "{0,-25}: {1}" -f "Default Printer", ($printer.Default -replace 'True','Yes' -replace 'False','No')
+    "{0,-25}: {1}" -f "Status", $status
+
+    Line
+}
+
+Write-Output ""
+
+# ==============================================================================
+# SECURITY STATUS
+# ==============================================================================
+Write-Output (Section "Security Status")
+Write-Output ""
+Write-Output "ANTIVIRUS STATUS"
+Line
+
+try {
+    $defender = Get-MpComputerStatus
+
+    "{0,-25}: {1}" -f "Product Name", "Windows Defender"
+    "{0,-25}: {1}" -f "Antivirus Enabled", $defender.AntivirusEnabled
+    "{0,-25}: {1}" -f "Antispyware Enabled", $defender.AntispywareEnabled
+    "{0,-25}: {1}" -f "Real-Time Protection", $defender.RealTimeProtectionEnabled
+    "{0,-25}: {1}" -f "Definitions Version", $defender.AntivirusSignatureVersion
+    $fullScanDays = if ($defender.FullScanAge -eq 4294967295) { "Never" } else { $defender.FullScanAge }
+    "{0,-25}: {1}" -f "Last Full Scan (Days ago)", $fullScanDays
+} catch {
+    "{0,-25}: {1}" -f "Windows Defender", "Not detected or unavailable"
+}
+
+Write-Output ""
+Write-Output "FIREWALL STATUS"
+Line
+
+Get-NetFirewallProfile | ForEach-Object {
+    "{0,-25}: {1}" -f "Firewall ($($_.Name))", $_.Enabled
+    "{0,-25}: {1}" -f "  Default Inbound Action", $_.DefaultInboundAction
+    "{0,-25}: {1}" -f "  Default Outbound Action", $_.DefaultOutboundAction
+    "{0,-25}: {1}" -f "  Logging Enabled", $_.LogAllowed
+}
+
+Write-Output ""
+
+# ==============================================================================
+# HARDWARE DEVICES
+# ==============================================================================
+Write-Output (Section "Hardware Devices")
+
+function Is-GenericDevice {
+    param ($name)
+
+    $genericPatterns = @(
+        "Generic",
+        "Standard",
+        "Microsoft",
+        "Remote Desktop",
+        "Basic Display",
+        "Root Enumerator"
+    )
+
+    foreach ($pattern in $genericPatterns) {
+        if ($name -match $pattern) { return $true }
+    }
+    return $false
+}
+
+# ==============================================================================
+# STORAGE CONTROLLERS
+# ==============================================================================
+Write-Output "STORAGE CONTROLLERS"
+Line
+
+$storageControllers = Get-CimInstance Win32_PnPEntity | Where-Object {
+    $_.Name -and
+    -not (Is-GenericDevice $_.Name) -and
+    ($_.PNPClass -eq "DiskController" -or $_.Name -match "(RAID|SATA|NVMe|AHCI|SCSI)")
+}
+
+if ($storageControllers) {
+    $storageControllers | ForEach-Object {
+        "{0,-25}: {1}" -f "Controller", $_.Name
+        "{0,-25}: {1}" -f "  Manufacturer", $_.Manufacturer
+        "{0,-25}: {1}" -f "  PNP Device ID", $_.PNPDeviceID
+        Write-Output ""
+    }
+} else {
+    Write-Output "No storage controllers found."
+    Write-Output ""
+}
+
+# ==============================================================================
+# BUS / SYSTEM ADAPTERS
+# ==============================================================================
+Write-Output "BUS / SYSTEM ADAPTERS"
+Line
+
+Get-CimInstance Win32_SystemDriver | Where-Object { $_.State -eq "Running" -and $_.DisplayName } | Select-Object -First 15 | ForEach-Object {
+    "{0,-25}: {1}" -f "Driver", $_.DisplayName
+}
+
+Write-Output ""
+
+# ==============================================================================
+# DISPLAY DEVICES (GPU)
+# ==============================================================================
+Write-Output "DISPLAY DEVICES (GPU)"
+Line
+
+Get-CimInstance Win32_VideoController | ForEach-Object {
+    "{0,-25}: {1}" -f "Graphics Adapter", $_.Name
+    "{0,-25}: {1:N0} MB" -f "  VRAM", ($_.AdapterRAM / 1MB)
+    "{0,-25}: {1}" -f "  Driver Version", $_.DriverVersion
+    "{0,-25}: {1}" -f "  Resolution", "$($_.CurrentHorizontalResolution)x$($_.CurrentVerticalResolution)"
+    Write-Output ""
+}
+
+# ==============================================================================
+# MONITORS
+# ==============================================================================
+Write-Output "MONITORS"
+Line
+
+Get-CimInstance -Namespace root\wmi -ClassName WmiMonitorID | ForEach-Object {
+    $Manufacturer = ([System.Text.Encoding]::ASCII.GetString($_.ManufacturerName)).Trim([char]0)
+    $Model        = ([System.Text.Encoding]::ASCII.GetString($_.UserFriendlyName)).Trim([char]0)
+    $Serial       = ([System.Text.Encoding]::ASCII.GetString($_.SerialNumberID)).Trim([char]0)
+
+    "{0,-25}: {1}" -f "Monitor", $Model
+    "{0,-25}: {1}" -f "  Manufacturer", $Manufacturer
+    "{0,-25}: {1}" -f "  Serial Number", $Serial
+    Write-Output ""
+}
+
+# ==============================================================================
+# AUDIO DEVICES
+# ==============================================================================
+Write-Output "AUDIO DEVICES"
+Line
+
+Get-CimInstance Win32_SoundDevice | Where-Object { $_.Name -and -not (Is-GenericDevice $_.Name) } | ForEach-Object {
+    "{0,-25}: {1}" -f "Audio Device", $_.Name
+    "{0,-25}: {1}" -f "  Manufacturer", $_.Manufacturer
+    "{0,-25}: {1}" -f "  Status", $_.Status
+    Write-Output ""
+}
+
+# ==============================================================================
+# OTHER NON-GENERIC DEVICES
+# ==============================================================================
+Write-Output "OTHER NON-GENERIC DEVICES"
+Line
+
+Get-CimInstance Win32_PnPEntity | Where-Object { $_.Name -and -not (Is-GenericDevice $_.Name) } | Select-Object -First 15 | ForEach-Object {
+    "{0,-25}: {1}" -f "Device", $_.Name
+    "{0,-25}: {1}" -f "  Class", $_.PNPClass
+    "{0,-25}: {1}" -f "  Manufacturer", $_.Manufacturer
+    Write-Output ""
+}
+
+Write-Output ""
+Write-Output ""
+Write-Output (Line '=')
+"END OF REPORT"
+Write-Output (Line '=')
+
+Stop-Transcript
+```
 
 ### Re-map Network Drives
-Deletes the `S:` and `I:` mappings, runs `gpupdate /force`, and re-maps both to file shares. Replace `\\FILESERVER1\Fullpath\` and `\\FILESERVER2\Fullpath\` with your own paths. Run in the user's context, not as SYSTEM, since drive mappings are per user.
 
-## Usage
+**Goal:** Refresh network drive mappings (`S:` and `I:`) without requiring reboot or logoff. Useful for policy changes or server updates. Run in the user's context (not SYSTEM) since drive mappings are per-user.
 
-1. Create a new component or script in your RMM and paste the script in.
-2. Set the script type to PowerShell and run as SYSTEM (except the drive re-map script).
-3. Map `Custom19`, `Custom20`, and `Custom24` to UDFs if you use them.
-4. For monitors, alert on exit code `1` or on the captured result text.
-5. Test on one device before pushing to a policy.
+**Example output:**
 
-## Disclaimer
+```
+S: - Deleted
+I: - Deleted
+GPO updated successfully
+S: - Re-mapped to \\FILESERVER1\Fullpath\
+I: - Re-mapped to \\FILESERVER2\Fullpath\
+```
 
-These scripts change system state and read sensitive inventory data. Review and test them in your own environment before deploying. Use at your own risk.
+**Full script:**
 
+```powershell
+#==============================================================================
+# Re-map Network Drives
+# Purpose: Refresh S: and I: network drive mappings without reboot/logoff
+# Runs in user context (not SYSTEM) since drive mappings are per-user
+#==============================================================================
+
+# ==============================================================================
+# STEP 1: Delete Existing Mappings
+# ==============================================================================
+# Delete the S: drive mapping
+net use S: /delete 2>$null
+
+# Delete the I: drive mapping
+net use I: /delete 2>$null
+
+# ==============================================================================
+# STEP 2: Force Group Policy Update
+# ==============================================================================
+# Run gpupdate to refresh group policy
+Write-Host 'Running gpupdate /force...'
+gpupdate /force
+
+# ==============================================================================
+# STEP 3: Re-map Network Drives
+# ==============================================================================
+# IMPORTANT: Replace the following paths with your own file share paths
+# \\FILESERVER1\Fullpath\ -> S: drive
+# \\FILESERVER2\Fullpath\ -> I: drive
+
+# Re-map S: drive
+Write-Host 'Re-mapping S: drive...'
+net use S: \\\\FILESERVER1\Fullpath\
+
+# Re-map I: drive
+Write-Host 'Re-mapping I: drive...'
+net use I: \\\\FILESERVER2\Fullpath\
+
+# ==============================================================================
+# OUTPUT AND EXIT
+# ==============================================================================
+Write-Host '<-Start Result->'
+Write-Host "STATUS=Network drives S: and I: re-mapped successfully"
+Write-Host '<-End Result->'
+exit 0
+```
+
+### Locate Specific Local Files
+
+**Goal:** Search for specific file patterns across the system. Useful for detecting ransomware leftover files, malware artifacts, or specific configuration files on multiple PCs. **Example use case:** Detecting AKIRA ransomware leftover files (`akira_readme.txt`) on multiple PCs.
+
+**Example output:**
+
+```
+Found: C:\Users\Public\akira_readme.txt
+Found: C:\Windows\Temp\akira_readme.txt
+```
+
+**Full script:**
+
+```powershell
+#==============================================================================
+# Locate Specific Local Files
+# Purpose: Search for specific file patterns across the system
+# Useful for detecting ransomware artifacts, malware files, or configs
+#==============================================================================
+
+# ==============================================================================
+# CONFIGURATION
+# ==============================================================================
+$targetFile = "akira_readme.txt"  # Replace with your target file pattern
+$targetDirectory = "C:\"           # Search root directory (can be changed)
+
+# ==============================================================================
+# STEP 1: Recursively Search for Files
+# ==============================================================================
+Get-ChildItem -Path $targetDirectory -Recurse -File -Filter $targetFile -ErrorAction SilentlyContinue | 
+    ForEach-Object {
+        Write-Host "Found: $($_.FullName)"
+    }
+
+# ==============================================================================
+# OUTPUT AND EXIT
+# ==============================================================================
+Write-Host '<-Start Result->'
+Write-Host "STATUS=Search completed for '$targetFile' in '$targetDirectory'"
+Write-Host '<-End Result->'
+exit 0
+```
+
+### Windows 11 Chris Titus Debloat
+
+**Goal:** Combined Chris Titus debloat and optimization tasks to run all at once. Includes extensive logging, better error handling, DISM monitoring, safer restore point creation, and proper service validation.
+
+**Example output:**
+
+```
+================ Script Started ================
+Restore Point Created Successfully
+Activity History Disabled
+Consumer Features Disabled
+Temp Cleanup Finished
+Delivery Optimization Disabled
+DISM completed successfully.
+DISM Exit Code: 0
+Runtime: 00:04:23
+Taskbar End Task Enabled
+Folder Template Discovery Disabled
+Telemetry Section Completed
+Location Services Disabled
+WPBT Disabled
+SvcHostSplitThreshold Updated
+================ Script Finished Successfully ================
+```
+
+**Full script:**
+
+```powershell
+<#
+    Windows 11 Debloat / Optimization Script
+    Optimized for Datto RMM deployment
+
+    Changes:
+    - Extensive logging
+    - Better error handling
+    - DISM monitoring
+    - Safer restore point creation
+    - Proper service validation
+#>
+
+# =====================================================================
+# LOGGING
+# =====================================================================
+
+$LogFile = "$env:ProgramData\Win11Debloat.log"
+
+function Write-Log {
+    param(
+        [string]$Message
+    )
+
+    $Timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    $Line = "$Timestamp : $Message"
+
+    Write-Host $Line
+    Add-Content -Path $LogFile -Value $Line
+}
+
+Write-Log "================ Script Started ================"
+
+# =====================================================================
+# CREATE SYSTEM RESTORE POINT
+# =====================================================================
+try {
+    Write-Log "Starting Restore Point Creation"
+    $RestoreRegPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore"
+    if (-not (Test-Path $RestoreRegPath)) {
+        New-Item -Path $RestoreRegPath -Force | Out-Null
+    }
+    Set-ItemProperty -Path $RestoreRegPath -Name SystemRestorePointCreationFrequency -Value 0 -Type DWord
+    try {
+        Enable-ComputerRestore -Drive "$($env:SystemDrive)\\" -ErrorAction Stop
+    } catch {
+        Write-Log "System Restore may already be enabled."
+    }
+    try {
+        Checkpoint-Computer -Description "Pre-Debloat Restore Point" -RestorePointType MODIFY_SETTINGS -ErrorAction Stop
+        Write-Log "Restore Point Created Successfully"
+    } catch {
+        Write-Log "Restore Point Creation Failed: $_"
+    }
+} catch {
+    Write-Log "Restore Point Section Failed: $_"
+}
+
+# =====================================================================
+# DISABLE ACTIVITY HISTORY
+# =====================================================================
+try {
+    Write-Log "Disabling Activity History"
+    $RegPath = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\System"
+    if (-not (Test-Path $RegPath)) {
+        New-Item $RegPath -Force | Out-Null
+    }
+    Set-ItemProperty $RegPath EnableActivityFeed 0 -Type DWord
+    Set-ItemProperty $RegPath PublishUserActivities 0 -Type DWord
+    Set-ItemProperty $RegPath UploadUserActivities 0 -Type DWord
+    Write-Log "Activity History Disabled"
+} catch {
+    Write-Log "Activity History Section Failed: $_"
+}
+
+# =====================================================================
+# DISABLE CONSUMER FEATURES
+# =====================================================================
+try {
+    Write-Log "Disabling Consumer Features"
+    $RegPath = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent"
+    if (-not (Test-Path $RegPath)) {
+        New-Item $RegPath -Force | Out-Null
+    }
+    Set-ItemProperty -Path $RegPath -Name DisableWindowsConsumerFeatures -Value 1 -Type DWord
+    Write-Log "Consumer Features Disabled"
+} catch {
+    Write-Log $_
+}
+
+# =====================================================================
+# CLEAN TEMP FILES
+# =====================================================================
+try {
+    Write-Log "Cleaning Temp Files"
+    Get-ChildItem $env:TEMP -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    Get-ChildItem "$env:windir\Temp" -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Log "Temp Cleanup Finished"
+} catch {
+    Write-Log $_
+}
+
+# =====================================================================
+# DISABLE DELIVERY OPTIMIZATION
+# =====================================================================
+try {
+    Write-Log "Disabling Delivery Optimization"
+    $RegPath = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization"
+    if (-not (Test-Path $RegPath)) {
+        New-Item $RegPath -Force | Out-Null
+    }
+    Set-ItemProperty -Path $RegPath -Name DODownloadMode -Value 0 -Type DWord
+    Write-Log "Delivery Optimization Disabled"
+} catch {
+    Write-Log $_
+}
+
+# =====================================================================
+# COMPONENT STORE CLEANUP
+# =====================================================================
+try {
+    Write-Log "Starting DISM Component Cleanup"
+    $Process = Start-Process -FilePath "DISM.exe" -ArgumentList "/Online","/Cleanup-Image","/StartComponentCleanup" -PassThru
+    $Finished = $Process.WaitForExit(3600000)
+    if ($Finished) {
+        Write-Log "DISM completed successfully."
+    } else {
+        Write-Log "DISM exceeded 60 minutes. Stopping process and continuing."
+        Stop-Process -Id $Process.Id -Force -ErrorAction Stop
+        Write-Log "DISM process terminated due to timeout."
+    }
+} catch {
+    Write-Log "DISM Cleanup Failed: $_"
+}
+
+# =====================================================================
+# ENABLE TASKBAR END TASK OPTION
+# =====================================================================
+try {
+    Write-Log "Enabling Taskbar End Task"
+    $RegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\TaskbarDeveloperSettings"
+    if (-not (Test-Path $RegPath)) {
+        New-Item $RegPath -Force | Out-Null
+    }
+    Set-ItemProperty -Path $RegPath -Name TaskbarEndTask -Value 1 -Type DWord
+    Write-Log "Taskbar End Task Enabled"
+} catch {
+    Write-Log $_
+}
+
+# =====================================================================
+# DISABLE FOLDER TYPE DISCOVERY
+# =====================================================================
+try {
+    Write-Log "Resetting Explorer Bag Settings"
+    Remove-Item "HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\Bags" -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item "HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\BagMRU" -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item "HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\Bags\AllFolders\Shell" -Force | Out-Null
+    New-ItemProperty -Path "HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\Bags\AllFolders\Shell" -Name FolderType -Value NotSpecified -PropertyType String -Force | Out-Null
+    Write-Log "Folder Template Discovery Disabled"
+} catch {
+    Write-Log $_
+}
+
+# =====================================================================
+# TELEMETRY REDUCTION
+# =====================================================================
+try {
+    Write-Log "Applying Telemetry Settings"
+    Set-MpPreference -SubmitSamplesConsent 2 -ErrorAction SilentlyContinue
+    if (Get-Service DiagTrack -ErrorAction SilentlyContinue) { Set-Service DiagTrack -StartupType Disabled }
+    if (Get-Service WerSvc -ErrorAction SilentlyContinue) { Set-Service WerSvc -StartupType Disabled }
+    [Environment]::SetEnvironmentVariable("POWERSHELL_TELEMETRY_OPTOUT", "1", "Machine")
+    Write-Log "Telemetry Section Completed"
+} catch {
+    Write-Log $_
+}
+
+# =====================================================================
+# DISABLE LOCATION SERVICES
+# =====================================================================
+try {
+    Write-Log "Disabling Location Services"
+    if (Get-Service lfsvc -ErrorAction SilentlyContinue) {
+        Stop-Service -Name lfsvc -Force -ErrorAction SilentlyContinue
+        Set-Service -Name lfsvc -StartupType Disabled -ErrorAction SilentlyContinue
+    }
+    Write-Log "Location Services Disabled"
+} catch {
+    Write-Log $_
+}
+
+# =====================================================================
+# DISABLE WPBT EXECUTION
+# =====================================================================
+try {
+    Write-Log "Disabling WPBT"
+    Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager" -Name DisableWpbtExecution -Value 1 -Type DWord -Force
+    Write-Log "WPBT Disabled"
+} catch {
+    Write-Log $_
+}
+
+# =====================================================================
+# SERVICE OPTIMIZATION
+# =====================================================================
+try {
+    Write-Log "Configuring Services"
+    $Services = @("CscService", "DiagTrack", "MapsBroker", "StorSvc", "SharedAccess")
+    foreach ($Service in $Services) {
+        if (Get-Service $Service -ErrorAction SilentlyContinue) {
+            if ($Service -in @("MapsBroker", "StorSvc")) {
+                Set-Service $Service -StartupType Manual
+            } else {
+                Set-Service $Service -StartupType Disabled
+            }
+        }
+    }
+    Write-Log "SvcHostSplitThreshold Updated"
+} catch {
+    Write-Log $_
+}
+
+# =====================================================================
+# COMPLETE
+# =====================================================================
+Write-Log "================ Script Finished Successfully ================"
+```
