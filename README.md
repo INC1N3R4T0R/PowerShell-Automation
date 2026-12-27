@@ -454,8 +454,6 @@ if ($processKilled -eq 0 -and $serviceStopped -eq 0 -and $installedRemoved -eq 0
 
 **Goal:** Generate a comprehensive Belarc-style system inventory report for documentation and auditing purposes.
 
-**Note:** The 'FORVAN' part has been removed and made ambiguous.
-
 **Example output:**
 
 ```
